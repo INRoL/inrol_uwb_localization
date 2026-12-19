@@ -1,0 +1,34 @@
+# Optional second stage: anchor self-calibration (paper Sec. V-B, Table II),
+# layered on the main demo image. Adds COLMAP (CPU, Ubuntu 24.04 package
+# 3.9.1), the vocabulary tree used for loop detection, and the two bundled
+# anchor self-calibration datasets (578 + 579 images, about 360 MB).
+#
+# Build (after the main image):
+#   docker build --progress=plain -t osrr/inrol__inrol_uwb_localization:demo .
+#   docker build --progress=plain -f docker/Dockerfile.anchor_calib \
+#     -t osrr/inrol__inrol_uwb_localization:anchor_calib .
+# Run (CPU only; ENVS and MODELS select environments and models):
+#   docker run --rm --cpus=3 -e NVIDIA_VISIBLE_DEVICES=void \
+#     -e ENVS="1 2" -e MODELS="A B C" \
+#     --name osrr_inrol_uwb_anchor osrr/inrol__inrol_uwb_localization:anchor_calib
+# Prints the anchor position/orientation RMSE next to Table II and
+#   [anchor_calib] RESULT: PASS|FAIL
+# Status (2026-12-19): COLMAP feature extraction and matching run; the CPU
+# mapper had not finished Env. #1 after 35 min on 3 CPUs, so this stage was
+# not completed end to end. A GPU COLMAP build would be much faster.
+FROM osrr/inrol__inrol_uwb_localization:demo
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        colmap python3-requests ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /opt/colmap_vocab \
+    && curl -fsSL -o /opt/colmap_vocab/vocab_tree_flickr100K_words256K.bin \
+       https://demuc.de/colmap/vocab_tree_flickr100K_words256K.bin
+COPY example/anchor_self_calibration1 /opt/inrol_uwb_localization/example/anchor_self_calibration1
+COPY example/anchor_self_calibration2 /opt/inrol_uwb_localization/example/anchor_self_calibration2
+COPY docker /opt/inrol_uwb_localization/docker
+
+ENV QT_QPA_PLATFORM=offscreen
+USER demo
+CMD ["python3", "/opt/inrol_uwb_localization/docker/run_anchor_calibration.py"]
