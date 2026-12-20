@@ -1,0 +1,107 @@
+# GPU variant of the optional anchor self-calibration stage (paper Sec. V-B,
+# Table II) plus the "calibrated" anchor columns of Table III. Layered on the
+# main demo image.
+#
+# COLMAP is pinned to 3.9.1 and built from source with CUDA (SiftGPU feature
+# extraction and matching on the GPU; GUI/OpenGL off, so no display is
+# needed; GLEW/OpenGL are still link-time dependencies of 3.9.1). COLMAP 3.9.1 has no GPU bundle adjustment: the mapper runs on CPU.
+#
+# The upstream filter hard-codes `use_calibrated_anchor = false`
+# (c++/app/filtering_state_estimation.cpp:61). This image compiles a second
+# binary, filtering_state_estimation_calibrated, from a build-time copy of
+# that file with only this flag set to true. The upstream file is unchanged.
+#
+# Build (after the main image; at most 3 parallel jobs):
+#   docker build --progress=plain -t osrr/inrol__inrol_uwb_localization:demo .
+#   docker build --progress=plain -f docker/Dockerfile.anchor_calib_gpu \
+#     -t osrr/inrol__inrol_uwb_localization:anchor_calib_gpu .
+# Run, keeping the outputs in ./out (the two stages share OUT_DIR):
+#   mkdir -p out && chmod 777 out
+#   # 1) COLMAP SfM, GPU SIFT (the only stage that needs --gpus all)
+#   docker run --rm --cpus=3 --gpus all -v "$PWD/out:/out" -e OUT_DIR=/out \
+#     -e STAGE=colmap --name osrr_inrol_uwb_colmap \
+#     osrr/inrol__inrol_uwb_localization:anchor_calib_gpu
+#   # 2) anchor self-calibration (Table II) and filters with the calibrated
+#   #    anchors (Table III "calibrated"), CPU only
+#   docker run --rm --cpus=3 -e NVIDIA_VISIBLE_DEVICES=void \
+#     -v "$PWD/out:/out" -e OUT_DIR=/out -e STAGE=chain \
+#     --name osrr_inrol_uwb_anchor \
+#     osrr/inrol__inrol_uwb_localization:anchor_calib_gpu
+# STAGE=all (default) runs both in one container and then needs --gpus all.
+# ENVS ("1 2") and MODELS ("A B C") select environments and models.
+# Prints
+#   [anchor_calib] TABLE II RESULT: PASS|FAIL
+#   [anchor_calib] TABLE III CALIBRATED RESULT: PASS|FAIL
+#   [anchor_calib] RESULT: PASS|FAIL
+
+FROM nvidia/cuda:12.6.3-devel-ubuntu24.04 AS colmap_build
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git ca-certificates cmake ninja-build build-essential \
+        libboost-program-options-dev libboost-filesystem-dev \
+        libboost-graph-dev libboost-system-dev \
+        libeigen3-dev libflann-dev libfreeimage-dev libmetis-dev \
+        libgoogle-glog-dev libgflags-dev libsqlite3-dev libceres-dev \
+        libglew-dev libgl-dev \
+    && rm -rf /var/lib/apt/lists/*
+ARG COLMAP_VERSION=3.9.1
+RUN git clone --depth 1 --branch ${COLMAP_VERSION} \
+        https://github.com/colmap/colmap.git /src/colmap
+# CUDA architectures are fixed (Pascal, Turing, Ampere) because the default
+# "native" needs a GPU at build time.
+# GCC 13: COLMAP 3.9.1 misses <memory> in image/line.cc ("'unique_ptr' is not
+# a member of 'std'"), so <memory> and <cstdint> are force-included.
+RUN cmake -S /src/colmap -B /src/colmap/build -GNinja \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/colmap \
+        -DCUDA_ENABLED=ON -DCMAKE_CUDA_ARCHITECTURES="61;75;86" \
+        -DGUI_ENABLED=OFF -DOPENGL_ENABLED=OFF -DCGAL_ENABLED=OFF \
+        -DTESTS_ENABLED=OFF \
+        -DCMAKE_CXX_FLAGS="-include memory -include cstdint" \
+    && cmake --build /src/colmap/build --parallel 3 \
+    && cmake --install /src/colmap/build
+RUN mkdir -p /opt/colmap/cudalib \
+    && cp -a /usr/local/cuda/lib64/libcudart.so.12* \
+             /usr/local/cuda/lib64/libcurand.so.10* /opt/colmap/cudalib/
+
+FROM osrr/inrol__inrol_uwb_localization:demo
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3-requests ca-certificates curl \
+        libboost-program-options1.83.0 libboost-filesystem1.83.0 \
+        libboost-graph1.83.0 libflann1.9 libfreeimage3 libmetis5 \
+        libsqlite3-0 libglew2.2 libgl1 libopengl0 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=colmap_build /opt/colmap/bin/colmap /usr/local/bin/colmap
+COPY --from=colmap_build /opt/colmap/cudalib/ /usr/local/lib/
+RUN ldconfig && colmap help | head -5 \
+    && ! ldd /usr/local/bin/colmap | grep "not found"
+RUN mkdir -p /opt/colmap_vocab \
+    && curl -fsSL -o /opt/colmap_vocab/vocab_tree_flickr100K_words256K.bin \
+       https://demuc.de/colmap/vocab_tree_flickr100K_words256K.bin
+
+# Filter with the self-calibrated anchors: a copy of the upstream app with
+# only `use_calibrated_anchor` flipped, built as an extra target.
+WORKDIR /opt/inrol_uwb_localization
+RUN sed 's/bool use_calibrated_anchor = false;/bool use_calibrated_anchor = true;/' \
+        c++/app/filtering_state_estimation.cpp \
+        > c++/app/filtering_state_estimation_calibrated.cpp \
+    && test "$(diff c++/app/filtering_state_estimation.cpp \
+                    c++/app/filtering_state_estimation_calibrated.cpp \
+               | grep -c '^[<>]')" = 2 \
+    && printf '%s\n' \
+        'add_executable(filtering_state_estimation_calibrated filtering_state_estimation_calibrated.cpp)' \
+        'target_include_directories(filtering_state_estimation_calibrated PUBLIC ${common_include_directory})' \
+        'target_link_libraries(filtering_state_estimation_calibrated PRIVATE libinroluwb)' \
+        >> c++/app/CMakeLists.txt \
+    && cmake -S c++ -B c++/build -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build c++/build -j3 \
+           --target filtering_state_estimation_calibrated
+
+COPY example/anchor_self_calibration1 /opt/inrol_uwb_localization/example/anchor_self_calibration1
+COPY example/anchor_self_calibration2 /opt/inrol_uwb_localization/example/anchor_self_calibration2
+COPY docker /opt/inrol_uwb_localization/docker
+
+ENV COLMAP_USE_GPU=true
+USER demo
+CMD ["python3", "/opt/inrol_uwb_localization/docker/run_anchor_calibration.py"]

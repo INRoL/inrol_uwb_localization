@@ -13,9 +13,11 @@
 #     --name osrr_inrol_uwb_anchor osrr/inrol__inrol_uwb_localization:anchor_calib
 # Prints the anchor position/orientation RMSE next to Table II and
 #   [anchor_calib] RESULT: PASS|FAIL
-# Status (2026-12-19): COLMAP feature extraction and matching run; the CPU
-# mapper had not finished Env. #1 after 35 min on 3 CPUs, so this stage was
-# not completed end to end. A GPU COLMAP build would be much faster.
+# Status: this CPU image was not run end to end (stopped after 35 min in the
+# mapper on 2026-12-19). Use docker/Dockerfile.anchor_calib_gpu instead: same
+# COLMAP version built with CUDA, completed for both environments on
+# 2026-12-20 (the mapper alone takes 48 to 106 min on 3 CPUs), and it also
+# builds the filter variant for the "calibrated" columns of Table III.
 FROM osrr/inrol__inrol_uwb_localization:demo
 
 USER root
